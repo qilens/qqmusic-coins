@@ -2,11 +2,13 @@
 
 Windows 下通过 ADB + OCR 在安卓真机或模拟器上自动完成 QQ 音乐「福利 · 赚金币」里的浏览、看视频等任务。全程白名单点击，识别不确定就停止。
 
-## 快速开始
+## 克隆运行
 
-环境要求：Windows 10/11、Python 3.10+、Windows 中文 OCR 语言包、已开启 USB 调试的设备或模拟器（实测 1080×1920 / 1260×2800）。
+环境要求：Windows 10/11、Python 3.10+、Windows 中文 OCR 语言包、已开启 USB 调试的设备或模拟器（实测 1080×1920 / 1260×2800）。adb 已随仓库提供，无需另装。
 
 ```powershell
+git clone https://github.com/qilens/qqmusic-coins.git
+cd qqmusic-coins
 python -m pip install -r requirements.txt
 ```
 
@@ -15,7 +17,7 @@ python -m pip install -r requirements.txt
 - 双击 `start.cmd`：图形控制台，可暂停/继续/结束，默认不限轮数和时长
 - 命令行：`powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -Minutes 180`
 
-同时连接多台设备时自动优先模拟器；需要固定设备时传 `--serial emulator-5554`。
+同时连接多台设备时自动优先模拟器；需要固定设备时在 `browse_coins.py` 后加 `--serial emulator-5554`。首次运行若被 PowerShell 拦截，用上面的 `-ExecutionPolicy Bypass` 写法即可。
 
 ## 文件说明
 
