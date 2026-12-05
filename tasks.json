@@ -1,0 +1,30 @@
+{
+  "package": "com.tencent.qqmusic",
+  "max_minutes": 3,
+  "tasks": [
+    {
+      "name": "进入看视频金币任务",
+      "repeat": 1,
+      "steps": [
+        {
+          "action": "assert",
+          "selector": {
+            "text": "金币中心"
+          }
+        },
+        {
+          "action": "assert",
+          "selector": {
+            "text": "看视频领金币"
+          }
+        },
+        {
+          "action": "tap",
+          "selector": {
+            "text": "看视频"
+          }
+        }
+      ]
+    }
+  ]
+}
