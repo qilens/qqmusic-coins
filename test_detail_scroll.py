@@ -39,14 +39,9 @@ def swipes(calls):
     return [c for c in calls if c[:3]==('shell','input','swipe')]
 
 class DetailSeconds(unittest.TestCase):
-    def test_buffer_plus_random_fraction(self):
-        values=[b.detail_seconds(15) for _ in range(5000)]
-        self.assertTrue(all(16<=v<=18 for v in values))
-        self.assertGreater(len(set(values)),4900)
-    def test_scales_with_page_demand(self):
+    def test_adds_three_seconds(self):
         for demand in (5,15,30,60):
-            values=[b.detail_seconds(demand) for _ in range(500)]
-            self.assertTrue(all(demand+1<=v<=demand+3 for v in values),demand)
+            self.assertEqual(b.detail_seconds(demand),demand+3,demand)
 
 class TapPoint(unittest.TestCase):
     def test_scattered_buttons_spread_inside_area(self):

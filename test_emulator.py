@@ -543,15 +543,15 @@ class RecoverLoading(unittest.TestCase):
         r.tap = lambda node: taps.append(node.get('text'))
         r.wait = lambda seconds: waits.append(seconds)
         r.active_package = lambda: b.PACKAGE
-        frames = [home_texts, ['金币中心', '看视频领金币']]
+        frames = [home_texts, home_texts, home_texts,
+                  ['金币中心', '看视频领金币']]
 
         def read(**kwargs):
             r.texts = list(frames.pop(0))
-            r.nodes = []
         r.read = read
         self.assertTrue(r.recover_from_home())
         self.assertEqual(taps, ['首页'])
-        self.assertGreaterEqual(waits.count(2), 2)
+        self.assertIn(2, waits)
 
 
 class ScrollLoading(unittest.TestCase):

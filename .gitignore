@@ -3,3 +3,7 @@ backup_*/
 __pycache__/
 *.pyc
 tools/platform-tools.zip
+build/
+dist/
+*.spec
+.workbuddy/

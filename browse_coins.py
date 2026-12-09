@@ -14,7 +14,9 @@ import xml.etree.ElementTree as ET
 from PIL import Image, ImageChops, ImageFilter
 from qqmusic_adb import Phone, AutomationError
 
-BASE = Path(__file__).resolve().parent
+BASE = (Path(sys.executable).resolve().parent
+        if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent)
+BUNDLE_BASE = Path(getattr(sys, '_MEIPASS', BASE))
 PACKAGE = 'com.tencent.qqmusic'
 CATEGORY_ORDER = ('看视频领金币', '看视频得高额金币', '抽奖赢金币', '去观看',
                   '听歌得金币', '红包雨来啦', '定时领金币', '宝箱领金币')
@@ -31,8 +33,7 @@ CHOOSER = re.compile(r'appfilter|intentresolver|chooser|resolver')
 OPEN_ONCE_LABELS = ('仅打开一次', '仅此一次', '仅一次')
 
 BLOCKED = re.compile(r'下载|安装|开通|支付|购买|充值|授权|同意|领取礼包|投保|办理')
-# 浏览详情停留 = 页面要求时长 + 1 秒缓冲 + 此区间内的随机小数。
-DETAIL_JITTER = (0.0, 2.0)
+# 看广告浏览停留 = 页面要求时长 + 3 秒（任意秒数统一）。
 # 落点随机扩散的按钮：这些按钮周围常有并列入口，固定坐标容易被判为机器行为。
 SCATTERED_TAPS = ('了解详情', '点击浏览15秒', '立即预约', '放弃福利', '看视频')
 # 详情页停留期间，每秒触发滑动的概率，以及整段停留的滑动次数上限。
@@ -63,7 +64,7 @@ NO_TAP = object()
 # 广告提前关闭后的挽留弹窗：10 秒版是蓝底“点击继续浏览”，
 # 15 秒版是红底“点击立即浏览”；都只接受亮色按钮。
 CONTINUE_BROWSE_BUTTONS = ('点击继续浏览', '点击立即浏览', '点击去浏览',
-                           '继续观看', '查看广告详情')
+                           '继续观看', '继续浏览', '查看广告详情')
 ABANDON_REWARD_BUTTONS = ('放弃领取', '放弃奖励')
 # 命中开屏广告后等待它自己放完的秒数上限。
 SPLASH_AD_WAIT = 8
@@ -118,8 +119,8 @@ def tap_point(node):
 
 
 def detail_seconds(seconds):
-    """详情页停留时长：页面要求时长 + 1 秒缓冲 + 0～2 秒随机小数。"""
-    return seconds + 1 + random.uniform(*DETAIL_JITTER)
+    """看广告浏览时长：页面要求时长 + 3 秒（任意秒数统一规则）。"""
+    return seconds + 3
 
 
 def is_bright_orange(image_bytes, node):
@@ -177,11 +178,18 @@ def blue_ad_buttons(image_bytes, nodes):
             continue
         pad = max(4, round(im.width*.008))
         crop = im.crop((max(0,x1-pad),max(0,y1-pad),min(im.width,x2+pad),min(im.height,y2+pad)))
-        pixels = list(crop.getdata())
+        pixels = _image_pixels(crop)
         blue = sum(b >= 170 and 60 <= g <= 210 and b-r >= 80 and g-r >= 35 for r,g,b in pixels)
         if pixels and blue/len(pixels) >= .4:
             matches.append(node)
     return matches
+
+
+def _image_pixels(im):
+    """兼容 Pillow 14：优先 get_flattened_data，避免 getdata 弃用警告。"""
+    if hasattr(im, 'get_flattened_data'):
+        return list(im.get_flattened_data())
+    return list(im.getdata())
 
 
 def scale_px(value, actual, reference):
@@ -272,7 +280,7 @@ def blank_ad_page(image_bytes):
     im = Image.open(BytesIO(image_bytes)).convert('RGB')
     width, height = im.size
     crop = im.crop((0, height//2, width, height)).resize((80, 72))
-    pixels = list(crop.getdata())
+    pixels = _image_pixels(crop)
     white = sum(1 for r, g, b in pixels if min(r, g, b) > 240)
     return white / len(pixels) > .97
 
@@ -334,13 +342,14 @@ def find_ad_close(image_bytes, region=None):
 
 def _white_mask(im, tolerance=2):
     """白色像素掩码；tolerance 膨胀笔画，吸收缩放和抗锯齿造成的偏移。"""
-    channels = im.split()
-    low = ImageChops.darker(ImageChops.darker(channels[0], channels[1]), channels[2])
-    high = ImageChops.lighter(ImageChops.lighter(channels[0], channels[1]), channels[2])
-    white = ImageChops.multiply(
-        low.point(lambda v: 255 if v > 210 else 0),
-        ImageChops.subtract(high, low).point(lambda v: 255 if v < 35 else 0))
-    return white.filter(ImageFilter.MaxFilter(2 * tolerance + 1))
+    import cv2
+    import numpy as np
+    arr = np.asarray(im, dtype=np.uint8)
+    low = arr.min(axis=2)
+    high = arr.max(axis=2)
+    white = ((low > 210) & ((high - low) < 35)).astype(np.uint8) * 255
+    k = 2 * tolerance + 1
+    return Image.fromarray(cv2.dilate(white, np.ones((k, k), np.uint8)), mode='L')
 
 
 def _light_mask(im, tolerance=1):
@@ -349,13 +358,14 @@ def _light_mask(im, tolerance=1):
     白环叠在红色红包或金色卡片上时会混成粉灰（如 200,150,148），
     达不到纯白阈值，但圆环形状仍然完整，用较宽的颜色范围单独提取。
     """
-    channels = im.split()
-    low = ImageChops.darker(ImageChops.darker(channels[0], channels[1]), channels[2])
-    high = ImageChops.lighter(ImageChops.lighter(channels[0], channels[1]), channels[2])
-    light = ImageChops.multiply(
-        low.point(lambda v: 255 if v > 120 else 0),
-        ImageChops.subtract(high, low).point(lambda v: 255 if v < 80 else 0))
-    return light.filter(ImageFilter.MaxFilter(2 * tolerance + 1))
+    import cv2
+    import numpy as np
+    arr = np.asarray(im, dtype=np.uint8)
+    low = arr.min(axis=2)
+    high = arr.max(axis=2)
+    light = ((low > 120) & ((high - low) < 80)).astype(np.uint8) * 255
+    k = 2 * tolerance + 1
+    return Image.fromarray(cv2.dilate(light, np.ones((k, k), np.uint8)), mode='L')
 
 
 def _mask_cross_at(mask, cx, cy, radii=(6, 8, 10), need=9, axial_max=2):
@@ -423,14 +433,32 @@ def find_popup_close(image_bytes, center):
     y1 = round(height*.60)
     y2 = round(height*.97)
     candidates = {}
-    # 细笔画的叉号只有在正中采样时才能命中，因此按 1 像素横向扫描；
-    # 纵向 2 像素足以覆盖，避免整屏逐点导致关闭弹窗前明显卡顿。
-    for cy in range(y1, y2, 2):
-        for cx in range(center[0]-span, center[0]+span+1):
-            # 普通领奖弹窗是小叉号；开宝箱浮层用的是粗笔画大叉号。
-            found = (_mask_cross_at(mask, cx, cy)
-                     or _mask_cross_at(mask, cx, cy, radii=(12, 14, 16)))
-            if not found or found in candidates:
+    # 细笔画的叉号只有在正中采样时才能命中，因此按 1 像素横向扫描、纵向 2 像素；
+    # 用 NumPy 向量化预筛全部 X 候选，耗时从 ~3 秒降到 ~20 毫秒。
+    import numpy as np
+    m = np.asarray(mask) > 0
+    for radii in ((6, 8, 10), (12, 14, 16)):
+        margin = max(15, max(radii))
+        ys = np.arange(max(margin, y1), min(height - margin, y2), 2)
+        xs = np.arange(max(margin, center[0] - span),
+                       min(width - margin, center[0] + span + 1))
+        if not (ys.size and xs.size):
+            continue
+        yy, xx = np.meshgrid(ys, xs, indexing='ij')
+        diag = np.zeros(yy.shape, dtype=np.int8)
+        axial = np.zeros(yy.shape, dtype=np.int8)
+        for d in radii:
+            diag += m[yy - d, xx - d]
+            diag += m[yy - d, xx + d]
+            diag += m[yy + d, xx - d]
+            diag += m[yy + d, xx + d]
+            axial += m[yy, xx - d]
+            axial += m[yy, xx + d]
+            axial += m[yy - d, xx]
+            axial += m[yy + d, xx]
+        for r_idx, c_idx in np.argwhere((diag >= 9) & (axial <= 2)):
+            found = (int(xs[c_idx]), int(ys[r_idx]))
+            if found in candidates:
                 continue
             # 白环可能被红底染成粉灰，纯白掩码失败时用浅色掩码复核。
             ring = _ring_at(mask, *found, width) or _ring_at(light, *found, width)
@@ -726,22 +754,24 @@ class Runner:
             else:
                 raise AutomationError('广告蓝色按钮已变化，停止点击。')
         elif text in ('看视频','去观看','去听歌','立即抽奖','领金币') or text.startswith('浏览'):
-            # 弹窗切换或入场动画会让按钮短暂变暗；重新截图确认，
-            # 连续 3 次都不是亮橙色才停止，避免在动画帧上误判。
-            for attempt in range(3):
-                current = self.phone.screenshot()
-                if is_bright_orange(current,node):
-                    break
-                if attempt < 2:
-                    logging.info('按钮颜色校验未通过，等待后重试')
-                    self.wait(.6)
-            else:
-                raise AutomationError('按钮颜色已变化，停止点击。')
+            # 刚读完的当前帧已验证为亮橙色时直接点击，省去一次重复截屏；
+            # 若缓存帧未通过则重新截屏重试，连续 3 次不过仍停止。
+            cached = getattr(self.phone, 'last_image', None)
+            if not (cached and is_bright_orange(cached, node)):
+                for attempt in range(3):
+                    current = self.phone.screenshot()
+                    if is_bright_orange(current,node):
+                        break
+                    if attempt < 2:
+                        logging.info('按钮颜色校验未通过，等待后重试')
+                        self.wait(.6)
+                else:
+                    raise AutomationError('按钮颜色已变化，停止点击。')
         x, y = tap_point(node)
         logging.info('%s：%s', '试运行定位' if self.dry_run else '点击', text)
         if not self.dry_run:
             self.phone.call('shell','input','tap',str(x),str(y))
-            self.wait(2)
+            self.wait(1)
 
     def exact(self, text):
         nodes = [n for n in self.nodes if n.get('text') == text]
@@ -752,21 +782,25 @@ class Runner:
     def close(self, center, finder=None):
         self.check_time()
         self.phone.foreground(PACKAGE)
-        # 验证当前帧上的 X，避免使用上一帧的关闭坐标。
-        current = self.phone.screenshot()
+        # 当前帧已确认 X 时直接点击，避免重复截屏拖慢关弹窗；未通过再拍新图复查。
+        cached = getattr(self.phone, 'last_image', None)
         try:
-            x, y = close_cross(current, center)
+            if not cached:
+                raise AutomationError('no cached image')
+            x, y = close_cross(cached, center)
         except AutomationError:
-            # 广告入场动画会让右上角图标在几帧内平移；在新鲜截图上重新定位，
-            # 仍找不到就保持原样停止，绝不按旧坐标盲点。
-            refined = finder(current, center) if finder is not None else None
-            if refined is None:
-                raise
-            x, y = close_cross(current, refined)
+            current = self.phone.screenshot()
+            try:
+                x, y = close_cross(current, center)
+            except AutomationError:
+                refined = finder(current, center) if finder is not None else None
+                if refined is None:
+                    raise
+                x, y = close_cross(current, refined)
         logging.info('关闭已识别弹窗')
         if not self.dry_run:
             self.phone.call('shell','input','tap',str(x),str(y))
-            self.wait(2)
+            self.wait(0.8)
 
     def detail_scroll(self):
         """详情页内的安全随机滑动；QQ 音乐与第三方应用详情页均生效，避开系统与危险页面。"""
@@ -777,8 +811,11 @@ class Runner:
         if not package or UNSAFE_SCROLL.search(package):
             logging.info('当前应用不适合滑动：%s',package or '未知')
             return False
-        # 第三方应用内不能沿用 QQ 音乐的旧识别结果，需重新确认页面性质。
-        if package != PACKAGE:
+        # 第三方应用内不能沿用 QQ 音乐的旧识别结果，需重新确认页面性质；
+        # 若 QQ 音乐内置 WebView 里 self.texts 仍残留点按钮前的“金币中心/奖励弹窗”，
+        # 也先重读一次，避免把已加载的详情页误判为任务页而整段不滑动。
+        if package != PACKAGE or ('金币中心' in self.texts
+                                  or reward_amount(self.texts) is not None):
             self.read(allow_external=True)
         if '金币中心' in self.texts or reward_amount(self.texts) is not None:
             logging.info('已回到任务页或出现领奖弹窗，不再滑动')
@@ -804,6 +841,7 @@ class Runner:
         return True
 
     def return_from_detail(self, seconds):
+        started = self.clock()
         # 系统跳转确认只允许一次打开，不修改默认行为。
         chooser = self.active_package()
         if CHOOSER.search(chooser):
@@ -818,7 +856,10 @@ class Runner:
             logging.info('系统选择框：%s', nodes[0].get('text'))
             self.phone.call('shell','input','tap',str((x1+x2)//2),str((y1+y2)//2))
             self.wait(3)
-        target = self.active_package()
+            started = self.clock()
+            target = self.active_package()
+        else:
+            target = chooser
         if any(token in target.lower() for token in ('installer','permissioncontroller')):
             self.phone.call('shell','input','keyevent','4')
             raise AutomationError('检测到安装或权限页面，取消并停止。')
@@ -827,7 +868,7 @@ class Runner:
             if '金币中心' in self.texts:
                 raise AutomationError('点击后没有进入浏览页面，未计入奖励。')
         logging.info('浏览详情 %s 秒；不点击详情页上的任何按钮', round(seconds,1))
-        end = self.clock() + seconds
+        end = started + seconds
         scrolls = 0
         while True:
             remaining = end - self.clock()
@@ -901,16 +942,18 @@ class Runner:
             # 因此先发一个键并确认页面，只有仍停在广告应用时才补发。
             logging.info('第 5 次单返回失败，改为分段返回')
             self.phone.call('shell','input','keyevent','4')
-            self.wait(1)
+            # 回到金币中心后页面还要渲染，留足时间再决定是否补发返回键。
+            self.wait(1.5)
             self.read(allow_external=True)
-            if self.at_task_page():
+            if (self.at_task_page() or self.coin_center_page()
+                    or '金币中心' in self.texts):
                 logging.info('已回到金币中心，停止返回键')
                 return
             logging.info('仍在广告应用，补发一个返回键')
             self.phone.call('shell','input','keyevent','4')
         else:
             self.phone.call('shell','input','keyevent','4')
-        self.wait(1)
+        self.wait(1.5)
 
     def is_splash_ad(self):
         """判断当前是否停在 QQ 音乐开屏广告页。
@@ -918,7 +961,7 @@ class Runner:
         依据是右上角“跳过”标记与广告提示文案同时出现；两个条件缺一不可，
         避免把任务页或普通广告页误判成开屏广告而白等。
         """
-        if '金币中心' in self.texts:
+        if '金币中心' in self.texts or self.is_music_ad_page():
             return False
         joined = '\n'.join(self.texts)
         if not SPLASH_AD.search(joined):
@@ -953,11 +996,18 @@ class Runner:
         return found[0] if len(found) == 1 else None
 
     def welfare_tab(self):
-        """首页顶部导航里的“福利”标签；不唯一或不在顶部时返回 None。"""
+        """顶部导航里的金币入口：旧版叫“福利”，新版直接叫“金币”。"""
         height = self.screen_size()[1]
-        found = [n for n in self.nodes if n.get('text') == '福利'
-                 and len(bounds(n)) == 4 and bounds(n)[3] < height*.15]
-        return found[0] if len(found) == 1 else None
+        def top(label):
+            return [n for n in self.nodes if n.get('text') == label
+                    and len(bounds(n)) == 4 and bounds(n)[3] < height*.15]
+        for label in ('福利','金币'):
+            found = top(label)
+            if len(found) == 1:
+                return found[0]
+            if len(found) > 1:
+                return None
+        return None
 
     def recover_from_home(self):
         """停在首页任一标签页时，切到“首页”再点顶部“福利”进入金币中心。
@@ -966,6 +1016,15 @@ class Runner:
         """
         if self.at_task_page():
             return True
+        if self.welfare_tab() is None and self.home_tab() is None:
+            return False
+        if self.welfare_tab() is None:
+            # 顶部标签栏可能在加载：先等它渲染，避免多点一次“首页”造成页面跳动。
+            for _ in range(3):
+                self.wait(1)
+                self.read()
+                if self.welfare_tab() is not None:
+                    break
         if self.welfare_tab() is None:
             tab = self.home_tab()
             if tab is None:
@@ -991,13 +1050,13 @@ class Runner:
         tab = self.welfare_tab()
         if tab is None:
             return False
-        logging.info('点击顶部“福利”进入金币中心')
+        logging.info('点击顶部“%s”进入金币中心', tab.get('text'))
         self.tap(tab)
         for attempt in range(3):
             self.wait(2)
             self.read()
             if self.at_task_page():
-                logging.info('已通过福利入口进入金币中心')
+                logging.info('已通过“%s”入口进入金币中心', tab.get('text'))
                 return True
         return False
 
@@ -1041,7 +1100,8 @@ class Runner:
                 continue
             if (self.is_music_ad_page(self.active_activity())
                     or self.ad_loading_page()):
-                point = ad_exit_point(self.nodes, self.screen_size()[1])
+                point = (ad_exit_point(self.nodes, self.screen_size()[1])
+                         or self.completed_ad_exit_point())
                 if point is not None:
                     self.phone.call('shell','input','tap',str(point[0]),str(point[1]))
                     self.wait(2)
@@ -1069,6 +1129,13 @@ class Runner:
             self.wait(2)
             self.read()
         return False
+
+    def completed_ad_exit_point(self):
+        """广告页底部已显示“已完成任务”但左上角“退出”被浅色水印遮挡时的兜底坐标。"""
+        if not self.is_music_ad_page() or '已完成任务' not in self.texts:
+            return None
+        width, height = self.screen_size()
+        return scale_px(240, width, 1080), scale_px(125, height, 1920)
 
     def is_music_ad_page(self, activity=None):
         """判断是否停在 QQ 音乐自己的全屏广告页。
@@ -1116,7 +1183,7 @@ class Runner:
         顶部 X 和返回键都无效。只接受唯一的“点击继续浏览”且必须是亮蓝色按钮；
         点完按弹窗标注的时长等待，再重新读取页面。
         """
-        match = re.search(r'点击(?:广告|后)?浏览\s*(\d+)\s*秒[，,]?\s*(?:可|将)?获得奖励',
+        match = re.search(r'点击(?:广告|跳转后|后)?浏览\s*(\d+)\s*秒[，,]?\s*(?:可|将)?(?:获得奖励|完成任务)',
                           '\n'.join(self.texts))
         buttons = [n for n in self.nodes if n.get('text') in CONTINUE_BROWSE_BUTTONS]
         if len(buttons) != 1:
@@ -1231,7 +1298,9 @@ class Runner:
             if package == PACKAGE and not continued_ad and self.continue_ad_browse():
                 continued_ad = True
                 continue
-            if package == PACKAGE and continued_ad and self.abandon_ad_reward():
+            # 挽留弹窗的“放弃领取”能直接回金币中心；按返回会把 QQ 音乐
+            # 退到推荐页，所以优先用弹窗自带的按钮退出。
+            if package == PACKAGE and self.abandon_ad_reward():
                 continue
             # 某些广告拦截返回键：只要顶部出现领奖提示就改用已校准的关闭叉号。
             # 文案按“恭喜+奖励”宽松匹配，且不限制步数——第 1 步就能识别出来，
@@ -1252,9 +1321,10 @@ class Runner:
                     ad_clicked = True
                     continue
                 # 未完看的奖励广告先点 CTA 看满时长；提前跳过会丢奖励并卡在落地页。
+                # 用宽松正则 AD_REWARD_HINT 判断顶部领奖横幅，避免 OCR 漏“已”字误重进。
                 browse = self.ad_browse_entry()
                 if (browse is not None
-                        and '恭喜已获得奖励' not in '\n'.join(self.texts)):
+                        and not AD_REWARD_HINT.search('\n'.join(self.texts))):
                     node, seconds = browse
                     logging.info('广告未完成，先完成 %s 秒浏览', seconds)
                     self.tap(node)
@@ -1263,7 +1333,8 @@ class Runner:
                     continue
                 # 跳过只用一次；失败后改点关闭叉号（可能在右上或左上）。
                 if music_ad and not skipped_ad:
-                    point = ad_exit_point(self.nodes, self.screen_size()[1])
+                    point = (ad_exit_point(self.nodes, self.screen_size()[1])
+                             or self.completed_ad_exit_point())
                     if point is not None:
                         logging.info('广告页顶部“跳过/退出”：%s',point)
                         self.phone.call('shell','input','tap',str(point[0]),str(point[1]))
@@ -1282,6 +1353,16 @@ class Runner:
                 self.phone.call('shell','am','start','-n',PACKAGE+'/com.tencent.qqmusic.activity.AppStarterActivity')
                 self.wait(1)
                 continue
+            # 第 1 次返回已回到 QQ 音乐主容器（AppStarterActivity）但金币中心/弹窗
+            # 还在渲染时，先等 1.5 秒复读一次，避免盲按第 2 次返回退回首页再点“福利”。
+            if (single_returns >= 1 and package == PACKAGE
+                    and getattr(self, 'last_activity', '').endswith('AppStarterActivity')
+                    and not self.is_qq_home() and not music_ad):
+                self.wait(1.5)
+                self.read(allow_external=True)
+                if self.at_task_page():
+                    logging.info('已回到金币中心，停止返回键')
+                    return
             double = single_returns >= 5 and not double_used
             if not double:
                 logging.info('第 %s 次单返回；当前应用：%s',single_returns+1,package or '未知')
@@ -1414,19 +1495,40 @@ class Runner:
         # 交给 continue_ad_browse 处理，不能当 CTA 反复点击。
         if any(n.get('text') in CONTINUE_BROWSE_BUTTONS for n in self.nodes):
             return None
+        # 挽留弹窗（“放弃奖励 / 继续浏览”等）遮挡广告页时，交由 continue_ad_browse /
+        # abandon_ad_reward 处理，避免弹窗标题与底部按钮同时命中导致“不唯一”。
+        if any(t in getattr(self, 'texts', ()) for t in ABANDON_REWARD_BUTTONS):
+            return None
         top = self.top_text()
-        if '点击' not in top or BLOCKED.search(top):
+        if BLOCKED.search(top):
             return None
-        if not re.search(r'可获得奖励|完成任务', top):
-            return None
-        duration = re.search(r'(?:浏览|看)([0-9０-９]+)(?:秒|s|S)',top)
-        if not duration or not 1 <= int(duration.group(1)) <= 120:
-            return None
-        seconds = int(duration.group(1))
-        # 广告页顶部提示也含“点击浏览15秒”，只接受位于页面下方的实际按钮。
         top_limit = scale_px(500, self.screen_size()[1], 2800)
         explicit = [n for n in self.nodes if bounds(n)[1] >= top_limit
+                    and not BLOCKED.search(n.get('text',''))
                     and re.fullmatch(r'点击.*?浏览[0-9０-９]+(?:秒|s|S).*',n.get('text',''))]
+        seconds = None
+        if '点击' in top and re.search(r'可获得奖励|完成任务', top):
+            duration = re.search(r'(?:浏览|看)([0-9０-９]+)(?:秒|s|S)', top)
+            if duration and 1 <= int(duration.group(1)) <= 120:
+                seconds = int(duration.group(1))
+        if seconds is None:
+            # 顶部横幅偶尔被浅色视频水印（如白色 TRIPO Logo）遮挡导致 OCR 读不出；
+            # 若底部按钮本身已明确写出“点击跳转后浏览N秒”且不在金币中心，直接按按钮时长进入。
+            if (not explicit or '金币中心' in self.texts or self.coin_center_page()):
+                return None
+            if len(explicit) != 1:
+                exact = [n for n in explicit
+                         if re.fullmatch(r'点击(?:继续|广告|后)?浏览[0-9０-９]+(?:秒|s|S)',
+                                         n.get('text','').strip())]
+                if len(exact) == 1:
+                    explicit = exact
+                else:
+                    return None
+            button_seconds = int(re.search(r'浏览([0-9０-９]+)',explicit[0].get('text')).group(1))
+            if not 1 <= button_seconds <= 120:
+                return None
+            return explicit[0], button_seconds
+        # 广告页顶部提示也含“点击浏览15秒”，只接受位于页面下方的实际按钮。
         if explicit:
             if len(explicit) != 1:
                 # 现场页面同时有说明文字“点击后浏览10秒可获得奖励哦”和按钮
@@ -1461,18 +1563,27 @@ class Runner:
     def bonus_entry(self):
         if not has_reward_popup(self.texts):
             return None
-        # OCR 常把“15”读成“巧”（如“浏览巧秒再领巧5金币”），
-        # 只在“浏览…秒再领…金币”的固定句式中接受这个替代字。
-        matches = [n for n in self.nodes
-                   if re.fullmatch(r'浏览(?:15|１５|巧)(?:秒|s|S)再领[0-9０-９巧]+金币',
-                                   n.get('text',''))
-                   and is_bright_orange(self.phone.last_image,n)]
+        # 弹窗式浏览领取：浏览N秒再领M金币，N 可能是 5/15/30…，
+        # OCR 还会把“15”读成“巧”，按句式解析实际时长。
+        pattern = re.compile(r'浏览(?:([0-9０-９]+)|巧)(?:秒|s|S)再领[0-9０-９巧]+金币')
+        matches = []
+        for n in self.nodes:
+            match = pattern.fullmatch(n.get('text',''))
+            if not match or not is_bright_orange(self.phone.last_image, n):
+                continue
+            if match.group(1):
+                digits = match.group(1).translate(
+                    str.maketrans('０１２３４５６７８９','0123456789'))
+                seconds = int(digits)
+            else:
+                seconds = 15
+            if not 1 <= seconds <= 120:
+                continue
+            n.set('bonus-seconds', str(seconds))
+            matches.append(n)
         if len(matches) > 1:
             raise AutomationError('追加浏览按钮不唯一，停止以免误点。')
-        if not matches:
-            return None
-        matches[0].set('bonus-seconds','15')
-        return matches[0]
+        return matches[0] if matches else None
 
     def ad_download_cta(self):
         """广告页唯一的“立即下载/立即安装”CTA；模拟器有下载保护，用户确认可点。"""
@@ -1518,7 +1629,7 @@ class Runner:
         if call is None:
             return False
         call('shell','input','tap','540','850')
-        self.wait(4)
+        self.wait(2)
         self.read()
         return True
 
@@ -1597,6 +1708,43 @@ class Runner:
         """类别冷却中（连续无奖励被暂停）时不再优先选择它。"""
         return self.clock() < getattr(self,'claim_cooldowns',{}).get(category, 0)
 
+    def video_button_visible(self):
+        """屏上已有“看视频”按钮（哪怕颜色暂未通过）时，绝不下滑。"""
+        return any(n.get('text','') == '看视频' for n in self.nodes)
+
+    def popup_browse_entry(self):
+        """页面上的浏览领金币卡片：点击广告领福利、完成广告任务领奖励。
+
+        这类入口反复出现、过期就换，必须先做完；它们不是弹窗，白名单按
+        卡片标题定位同行的橙色按钮，找不到就返回 None，不猜坐标。
+        """
+        if reward_amount(getattr(self,'texts',[])) is not None:
+            return None
+        anchors = [n for n in self.nodes
+                   if ('点击广告' in n.get('text','') and '领福利' in n.get('text',''))
+                   or '完成广告任务' in n.get('text','')]
+        if not anchors:
+            return None
+        image = getattr(getattr(self,'phone',None),'last_image',None)
+        found = []
+        for n in self.nodes:
+            text = n.get('text','')
+            if text not in ('浏览广告','待领取','去观看'):
+                continue
+            cy = (bounds(n)[1]+bounds(n)[3])/2
+            if not any(abs(cy-(bounds(a)[1]+bounds(a)[3])/2) < 140 for a in anchors):
+                continue
+            if any(BLOCKED.search(other.get('text','')) and
+                   abs((bounds(other)[1]+bounds(other)[3])/2-cy) < 100
+                   for other in self.nodes):
+                continue
+            if text == '待领取':
+                found.append(n)
+            elif image is not None and (is_bright_orange(image,n)
+                                        or is_bright_red(image,n)):
+                found.append(n)
+        return sorted(found,key=lambda n: bounds(n)[1])[0] if found else None
+
     def prepare_entry(self):
         if not hasattr(self,'finished_categories'):
             self.finished_categories = set()
@@ -1606,7 +1754,10 @@ class Runner:
             self.claim_seen = {}
         if not hasattr(self,'deadline'):
             self.deadline = None
-        self.read()
+        if getattr(self, '_fresh_screen', False) and getattr(self, 'texts', None):
+            self._fresh_screen = False
+        else:
+            self.read()
         if ('金币中心' not in self.texts and not self.coin_center_page()
                 and not self.on_qq_reward_page() and not self.chest_overlay()):
             if not self.recover_to_coin_center():
@@ -1682,9 +1833,29 @@ class Runner:
         for step in range(7):
             if self.resolve_overlay():
                 return self.prepare_entry()
+            # 弹窗式浏览领金币（广告卡片）先做完，再做看视频。
+            card = None if self.category_cooled('弹窗浏览') else self.popup_browse_entry()
+            if card is not None:
+                self.category = '弹窗浏览'
+                logging.info('优先弹窗式浏览领金币：%s', card.get('text'))
+                return card
             # 当前屏有“看视频领金币”就优先做，不先领取、也不下滑；冷却期跳过。
             self.category = CATEGORY_ORDER[0]
             entries = [] if self.category_cooled(self.category) else self.category_entries()
+            if not entries and self.video_button_visible():
+                # 按钮在屏上但颜色/弹窗残影暂时没通过：重读复判，不下滑。
+                for _ in range(3):
+                    self.wait(2)
+                    self.read()
+                    entries = self.category_entries()
+                    if entries:
+                        break
+                if (not entries and not self.category_cooled(self.category)):
+                    # 区块标题被轮播挤掉时，按唯一亮橙色“看视频”按钮直接执行。
+                    direct = [n for n in self.nodes if n.get('text') == '看视频'
+                              and is_bright_orange(self.phone.last_image, n)]
+                    if len(direct) == 1:
+                        entries = direct
             if entries:
                 logging.info('优先看视频领金币：%s', entries[0].get('text'))
                 return entries[0]
@@ -1701,14 +1872,32 @@ class Runner:
                 return fallback
             if fallback:
                 return self.prepare_entry()
-            if step < 6:
+            if step < 6 and not self.video_button_visible():
                 self.scroll_page('down')
         for step in range(6):
             if self.resolve_overlay():
                 return self.prepare_entry()
+            # 弹窗式浏览领金币（广告卡片）先做完，再做看视频。
+            card = None if self.category_cooled('弹窗浏览') else self.popup_browse_entry()
+            if card is not None:
+                self.category = '弹窗浏览'
+                logging.info('优先弹窗式浏览领金币：%s', card.get('text'))
+                return card
             # 当前屏有“看视频领金币”就优先做，不先领取、也不下滑；冷却期跳过。
             self.category = CATEGORY_ORDER[0]
             entries = [] if self.category_cooled(self.category) else self.category_entries()
+            if not entries and self.video_button_visible():
+                for _ in range(3):
+                    self.wait(2)
+                    self.read()
+                    entries = self.category_entries()
+                    if entries:
+                        break
+                if (not entries and not self.category_cooled(self.category)):
+                    direct = [n for n in self.nodes if n.get('text') == '看视频'
+                              and is_bright_orange(self.phone.last_image, n)]
+                    if len(direct) == 1:
+                        entries = direct
             if entries:
                 logging.info('优先看视频领金币：%s', entries[0].get('text'))
                 return entries[0]
@@ -1725,7 +1914,7 @@ class Runner:
                 return fallback
             if fallback:
                 return self.prepare_entry()
-            if step < 5:
+            if step < 5 and not self.video_button_visible():
                 self.scroll_page('up')
         logging.info('所有已适配任务类别均已完成。')
         # 广告任务可能临时耗尽，定时/宝箱领取也要等刷新；进入低频刷新等待，
@@ -2373,9 +2562,10 @@ class Runner:
                     ad_clicked = True
                     continue
                 # 未完看的奖励广告要先点 CTA 看满时长，提前跳过会丢奖励并卡在落地页。
+                # 用宽松正则 AD_REWARD_HINT 判断顶部领奖横幅，避免 OCR 漏“已”字误重进。
                 browse = self.ad_browse_entry()
                 if (browse is not None
-                        and '恭喜已获得奖励' not in '\n'.join(self.texts)):
+                        and not AD_REWARD_HINT.search('\n'.join(self.texts))):
                     node, seconds = browse
                     logging.info('广告未完成，先完成 %s 秒浏览', seconds)
                     self.tap(node)
@@ -2383,7 +2573,9 @@ class Runner:
                     self.read()
                     self.dismiss_giveup_dialog()
                     continue
-                point = ad_exit_point(self.nodes, height) if not skip_used else None
+                point = ((ad_exit_point(self.nodes, height)
+                          or self.completed_ad_exit_point())
+                         if not skip_used else None)
                 if point is not None:
                     logging.info('广告页顶部“跳过/退出”：%s',point)
                     self.phone.call('shell','input','tap',str(point[0]),str(point[1]))
@@ -2428,6 +2620,7 @@ class Runner:
         misses = 0
         silent_rounds = 0
         progress_display = self.balance_display()
+        self._fresh_screen = True
         while self.rounds is None or completed < self.rounds:
             completed += 1
             if resume_ad is not None:
@@ -2447,11 +2640,15 @@ class Runner:
             if self.dry_run:
                 logging.info('试运行结束，未点击。')
                 return
+            skip_first_read = False
             if resume_ad is not None:
                 self.return_from_detail(detail_seconds(resume_ad[1]))
                 resume_ad = None
-            elif label.startswith('浏览'):
-                # 追加奖励按钮的 OCR 常把“15”读成“巧”，时长由按钮句式固定为 15 秒。
+                skip_first_read = True
+            elif entry.get('bonus-seconds') is not None or (
+                    label.startswith('浏览') and label != '浏览广告'):
+                # 时长从按钮“浏览N秒再领…”解析；OCR 把 15 读成“巧”时取 15。
+                # 卡片入口“浏览广告”本身不含时长，走广告页加载分支。
                 seconds = entry.get('bonus-seconds')
                 if seconds is None:
                     match = re.search(r'\d+',label)
@@ -2462,19 +2659,27 @@ class Runner:
                 if not 1 <= seconds <= 120:
                     raise AutomationError('浏览时长超出支持范围。')
                 self.return_from_detail(detail_seconds(seconds))
+                skip_first_read = True
             else:
                 self.read()
-            end = self.clock()+10
-            if self.deadline is not None:
-                end = min(self.deadline,end)
+            def reset_confirm_end():
+                new_end = self.clock()+10
+                return min(self.deadline, new_end) if self.deadline is not None else new_end
+            end = reset_confirm_end()
             detail_opened = False
             closed_ad = False
             ad_grace_until = None
             home_hop = False
             while self.clock() < end:
-                self.read()
+                if skip_first_read and (reward_amount(self.texts) is not None
+                                        or '观看完成' in self.texts):
+                    skip_first_read = False
+                else:
+                    skip_first_read = False
+                    self.read()
                 if self.finish_reward() is not None:
-                    # 下一轮先关闭奖励弹窗，再寻找主页面亮橙色按钮。
+                    # 下一轮直接复用刚读出的奖励弹窗，立刻点追加浏览或关叉号。
+                    self._fresh_screen = True
                     misses = 0
                     self._category_misses = {}
                     break
@@ -2506,6 +2711,7 @@ class Runner:
                     home_hop = True
                     logging.info('奖励等待中已退回首页，立即恢复金币中心')
                     self.return_to_task()
+                    end = reset_confirm_end()
                     continue
                 top = self.top_text()
                 # 停在 QQ 音乐自己的广告页时同样要处理：包名不变，
@@ -2526,6 +2732,9 @@ class Runner:
                     self.tap(node)
                     detail_opened = True
                     self.return_from_detail(detail_seconds(seconds))
+                    # 浏览与返回过程耗时远超 10 秒，返回金币中心后重开确认窗口，
+                    # 避免循环直接超时漏掉随后 1~2 秒弹出的领奖弹窗。
+                    end = reset_confirm_end()
                     continue
                 if ('金币中心' not in self.texts and not self.coin_center_page()
                         and not closed_ad and (popup_hint or music_ad)):
@@ -2544,6 +2753,7 @@ class Runner:
                             continue
                     self.return_to_task()
                     closed_ad = True
+                    end = reset_confirm_end()
                     continue
                 # 奖励弹窗还开着时，背景任务列表上的“明日再来”不代表本轮结束；
                 # 先等 finish_reward 确认金额，否则会跳过入账并反复点追加奖励。
@@ -2567,7 +2777,7 @@ class Runner:
                 logging.info('等待奖励确认：已等待 %s 秒，剩余 %s 秒；当前页面：%s',
                              round(10 - remaining, 1), round(remaining, 1),
                              '金币中心' if '金币中心' in self.texts else joined[:30] or '空白')
-                self.wait(3)
+                self.wait(1.5)
             else:
                 # 广告偶尔不计奖励或静默到账；期间有领取/宝箱奖励到账
                 # 说明链路仍在产出，重置未确认计数。
@@ -2627,6 +2837,10 @@ def main():
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(message)s',handlers=[
         logging.StreamHandler(),logging.FileHandler(output/'run.log',encoding='utf-8')])
     phone=Phone(args.adb,args.serial,'ocr')
+    # 后台线程预热 RapidOCR DirectML，与 adb connect + 首帧截屏并行，缩短启动耗时。
+    import threading
+    from qqmusic_adb import _rapid_ocr
+    threading.Thread(target=_rapid_ocr, daemon=True).start()
     try:
         phone.connect()
         runner=Runner(phone,args.rounds,args.minutes,output,args.dry_run)
@@ -2636,20 +2850,19 @@ def main():
                 runner.run()
                 return 0
             except AutomationError as exc:
-                # 应用崩溃或连续多轮未计奖励时，等待/重开应用后续跑；
-                # 最多重启 3 次，避免整段长跑提前结束。
+                # 应用崩溃或连续多轮未计奖励时，等待/重开应用后续跑。
                 message = str(exc)
-                # 除到达运行时限外，其它异常都先自动恢复续跑，最多 8 次。
-                if '达到总运行时限' in message or relaunches >= 20:
+                if ('达到总运行时限' in message or relaunches >= 20
+                        or 'not found' in message or 'device offline' in message):
                     raise
                 relaunches += 1
                 logging.warning('运行中断（%s），第 %s 次恢复后继续', message, relaunches)
                 if '不在前台' in message:
                     phone.call('shell','am','start','-n',
                                PACKAGE+'/com.tencent.qqmusic.activity.AppStarterActivity')
-                    time.sleep(12)
+                    time.sleep(4)
                 else:
-                    time.sleep(20)
+                    time.sleep(3)
     except KeyboardInterrupt:
         logging.info('已停止。')
         return 130

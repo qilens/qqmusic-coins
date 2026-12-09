@@ -1,10 +1,14 @@
 # QQ 音乐金币任务自动化
 
-Windows 下通过 ADB + OCR 在安卓真机或模拟器上自动完成 QQ 音乐「福利 · 赚金币」里的浏览、看视频等任务。全程白名单点击，识别不确定就停止。
+Windows 下通过 ADB + RapidOCR（支持 DirectML GPU 加速）在安卓真机或模拟器上自动完成 QQ 音乐「福利 · 赚金币」里的浏览、看视频等任务。全程白名单点击，识别不确定就停止。
 
-## 克隆运行
+## 直接运行（推荐）
 
-环境要求：Windows 10/11、Python 3.10+、Windows 中文 OCR 语言包、已开启 USB 调试的设备或模拟器（实测 1080×1920 / 1260×2800）。adb 已随仓库提供，无需另装。
+前往 [Releases](https://github.com/qilens/qqmusic-coins/releases) 下载 `CoinDesk-v2.0.0-win64.zip`，解压后直接双击 `CoinDesk.exe` 即可打开桌面控制台（内置 Python、RapidOCR 模型与 `adb.exe`，无需另配环境）。
+
+## 源码运行
+
+环境要求：Windows 10/11、Python 3.10+、已开启 USB 调试的设备或模拟器（实测 1080×1920 / 1260×2800）。adb 已随仓库提供，无需另装。
 
 ```powershell
 git clone https://github.com/qilens/qqmusic-coins.git

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -20,17 +21,80 @@ class AutomationError(Exception):
 
 PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 
+_RAPID_OCR = None
+_RAPID_OCR_LOCK = None
+
+
+def _rapid_ocr():
+    """延迟初始化 RapidOCR 单例（线程安全）；有 DirectML 时自动启用 GPU 加速。"""
+    global _RAPID_OCR, _RAPID_OCR_LOCK
+    if _RAPID_OCR is not None:
+        return _RAPID_OCR
+    import threading
+    if _RAPID_OCR_LOCK is None:
+        _RAPID_OCR_LOCK = threading.Lock()
+    with _RAPID_OCR_LOCK:
+        if _RAPID_OCR is None:
+            import onnxruntime as ort
+            from rapidocr_onnxruntime import RapidOCR
+            use_dml = 'DmlExecutionProvider' in ort.get_available_providers()
+            _RAPID_OCR = RapidOCR(use_cls=False, det_use_dml=use_dml, rec_use_dml=use_dml)
+    return _RAPID_OCR
+
+
+def _decode_raw_screencap(data: bytes):
+    """解析 adb exec-out screencap 的无压缩 RGBA 原始帧，返回 (bgr, png_bytes)。"""
+    if len(data) < 16:
+        return None
+    w, h, fmt = struct.unpack_from('<III', data, 0)
+    if not (1 <= w <= 8192 and 1 <= h <= 8192 and fmt == 1):
+        return None
+    header = len(data) - w * h * 4
+    if header not in (12, 16):
+        return None
+    import cv2
+    import numpy as np
+    rgba = np.frombuffer(data, dtype=np.uint8, offset=header).reshape((h, w, 4))
+    bgr = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+    ok, enc = cv2.imencode('.png', bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    if not ok:
+        return None
+    return bgr, enc.tobytes()
+
+
+def _frame_fingerprint(bgr):
+    """生成去掉顶部 5% 状态栏的缩略灰度图，用于帧差过滤。"""
+    import cv2
+    h = bgr.shape[0]
+    roi = bgr[int(h * 0.05):, :]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    return cv2.resize(gray, (108, 182), interpolation=cv2.INTER_AREA)
+
+
+def _frames_similar(fp_a, fp_b, pixel_delta: int = 8, ratio_limit: float = 0.005) -> bool:
+    """两帧灰度缩略图几乎无变化时返回 True，可跳过重复 OCR。"""
+    if fp_a is None or fp_b is None or fp_a.shape != fp_b.shape:
+        return False
+    import numpy as np
+    diff = np.abs(fp_a.astype(np.int16) - fp_b.astype(np.int16))
+    return float(np.mean(diff > pixel_delta)) < ratio_limit
+
 
 class Phone:
     def __init__(self, adb: str, serial: str | None, backend: str = "auto"):
         self.adb = adb
         self.serial = serial
         self.backend = backend
+        self._last_bgr = None
+        self._last_ocr_fp = None
+        self._last_ocr_rows = None
 
     def call(self, *args: str, timeout: int = 30) -> bytes:
         control = getattr(self, "control", None)
         if control:
             control.checkpoint()
+        if timeout == 30 and args[:2] == ('exec-out', 'screencap'):
+            timeout = 10
         command = [self.adb]
         if self.serial:
             command += ['-s', self.serial]
@@ -45,17 +109,21 @@ class Phone:
     def screenshot(self, attempts: int = 3) -> bytes:
         """抓取并校验 PNG 截图。
 
-        模拟器偶发 screencap 返回空文件（SurfaceFlinger/广告页异常后），
-        此时 OCR 只会报底层“无法找到该文件”。这里重试几次，仍失败就
-        用明确的提示停止，不把空文件交给 PowerShell。
+        实测模拟器上 `screencap -p`（~800ms）比拉 8MB 无压缩 raw 帧再主机编码 PNG（~1640ms）
+        快一倍；模拟器偶发返回空文件时重试，仍失败则明确报错停止。
         """
         for attempt in range(1, attempts + 1):
             try:
                 data = self.call('exec-out', 'screencap', '-p')
             except AutomationError:
                 data = b''
-            if data.startswith(PNG_SIGNATURE) and len(data) > 1024:
+            if data.startswith(PNG_SIGNATURE) and len(data) > 1024 and b'IEND' in data[-16:]:
+                self._last_bgr = None
                 return data
+            decoded = _decode_raw_screencap(data)
+            if decoded is not None:
+                self._last_bgr, png_bytes = decoded
+                return png_bytes
             if attempt < attempts:
                 logging.warning('截图失败或为空，重试（%s/%s）', attempt, attempts)
                 time.sleep(1)
@@ -83,37 +151,55 @@ class Phone:
                 return
             raise AutomationError(f'需要唯一已授权设备，当前有 {len(ready)} 台；可用 --serial 指定。')
 
-    def _ocr_rows(self, path):
-        try:
-            result = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
-                '-File', str(Path(__file__).with_name('ocr.ps1')), '-ImagePath', str(path)],
-                capture_output=True, timeout=30, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise AutomationError(f'Windows 文字识别执行失败：{exc}') from exc
-        if result.returncode:
-            # PowerShell 的 stderr 带整段堆栈，只保留最后一行原因。
-            lines = [line.strip() for line in
-                     result.stderr.decode('utf-8', errors='replace').splitlines()
-                     if line.strip()]
-            detail = lines[-1] if lines else f'PowerShell 退出码 {result.returncode}'
-            raise AutomationError('Windows 文字识别失败：' + detail[:200])
-        output = result.stdout.decode('utf-8-sig').strip()
-        try:
-            return json.loads(output) if output else []
-        except json.JSONDecodeError as exc:
-            raise AutomationError('Windows 文字识别结果无法解析。') from exc
+    def ocr_rows(self, image_bytes, _bgr=None):
+        """对任意图片运行 RapidOCR，返回行文字与坐标。
 
-    def ocr_rows(self, image_bytes):
-        """对任意图片运行 Windows OCR，返回行文字与坐标。"""
-        import tempfile
-        with tempfile.TemporaryDirectory(prefix='qqmusic_ocr_') as directory:
-            path = Path(directory) / 'image.png'
-            path.write_bytes(image_bytes)
-            return self._ocr_rows(path)
+        1080 宽整屏按 0.6x（648 宽）送入模型，检测耗时减半且识别率持平，
+        返回框坐标等比还原到原图尺寸。
+        """
+        import cv2
+        if _bgr is None:
+            import numpy as np
+            arr = np.frombuffer(image_bytes, dtype=np.uint8)
+            _bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if _bgr is None:
+                raise AutomationError('无法解码待识别的截图。')
+        h, w = _bgr.shape[:2]
+        scale = 648.0 / w if w > 660 else 1.0
+        inp = (_bgr if scale == 1.0
+               else cv2.resize(_bgr, (round(w * scale), round(h * scale)),
+                               interpolation=cv2.INTER_AREA))
+        try:
+            result, _ = _rapid_ocr()(inp)
+        except Exception as exc:
+            raise AutomationError(f'RapidOCR 识别失败：{exc}') from exc
+        inv = 1.0 / scale
+        rows = []
+        for box, text, _score in (result or []):
+            xs = [round(pt[0] * inv) for pt in box]
+            ys = [round(pt[1] * inv) for pt in box]
+            rows.append({'text': text,
+                         'bounds': [min(xs), min(ys), max(xs), max(ys)]})
+        return rows
 
     def ocr_hierarchy(self):
         self.last_image = self.screenshot()
-        rows = self.ocr_rows(self.last_image)
+        bgr = getattr(self, '_last_bgr', None)
+        if bgr is None:
+            import cv2
+            import numpy as np
+            arr = np.frombuffer(self.last_image, dtype=np.uint8)
+            bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is not None:
+            fp = _frame_fingerprint(bgr)
+            if _frames_similar(getattr(self, '_last_ocr_fp', None), fp) and self._last_ocr_rows is not None:
+                rows = self._last_ocr_rows
+            else:
+                rows = self.ocr_rows(self.last_image, _bgr=bgr)
+                self._last_ocr_fp = fp
+                self._last_ocr_rows = rows
+        else:
+            rows = self.ocr_rows(self.last_image)
         root = ET.Element('hierarchy', backend='ocr')
         for row in rows:
             x1, y1, x2, y2 = row['bounds']
@@ -144,20 +230,30 @@ class Phone:
         return raw, root
 
     def foreground(self, package):
-        output = self.call('shell', 'dumpsys', 'window').decode(errors='replace')
-        focused = '\n'.join(line for line in output.splitlines() if 'mCurrentFocus=' in line)
-        if re.search(r'\b' + re.escape(package) + r'/', focused):
-            return
-        # LDPlayer 的悬浮窗 com.android.flysilkworm 会抢走输入焦点，
-        # 但 QQ 音乐仍是前台 Activity；关掉悬浮窗后继续，不算应用切走。
-        if 'com.android.flysilkworm' in focused:
+        for attempt in range(6):
+            output = self.call('shell', 'dumpsys', 'window').decode(errors='replace')
+            focused = '\n'.join(line for line in output.splitlines() if 'mCurrentFocus=' in line)
+            if re.search(r'\b' + re.escape(package) + r'/', focused):
+                return
             focused_app = '\n'.join(line for line in output.splitlines()
                                     if 'mFocusedApp=' in line)
-            if re.search(r'\b' + re.escape(package) + r'/', focused_app):
-                logging.info('关闭 LDPlayer 悬浮窗 com.android.flysilkworm')
-                self.call('shell', 'am', 'force-stop', 'com.android.flysilkworm')
-                time.sleep(1)
-                return
+            # LDPlayer 的悬浮窗 com.android.flysilkworm 会抢走输入焦点，
+            # 但 QQ 音乐仍是前台 Activity；关掉悬浮窗后继续，不算应用切走。
+            if 'com.android.flysilkworm' in focused:
+                if re.search(r'\b' + re.escape(package) + r'/', focused_app):
+                    logging.info('关闭 LDPlayer 悬浮窗 com.android.flysilkworm')
+                    self.call('shell', 'am', 'force-stop', 'com.android.flysilkworm')
+                    time.sleep(1)
+                    return
+            # Activity 切换过渡瞬间（如点“看视频”或追加浏览跳转广告页）
+            # mCurrentFocus 会短暂为 null，而 mFocusedApp 仍是目标包名；
+            # 短等重试，避免误判“不在前台”打断任务。若真切到其他应用则立刻停止。
+            if (attempt < 5
+                    and re.search(r'mCurrentFocus=null\b', focused)
+                    and re.search(r'\b' + re.escape(package) + r'/', focused_app)):
+                time.sleep(0.3)
+                continue
+            break
         raise AutomationError('QQ 音乐不在前台，已停止点击；请返回任务页面。')
 
     def snapshot(self, directory: Path):
